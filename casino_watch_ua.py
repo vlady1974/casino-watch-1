@@ -1,12 +1,8 @@
 
-import os
-import time
-import sqlite3
-import threading
+import os, time, sqlite3, threading
 from datetime import datetime
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
-
 import requests
 from PIL import ImageGrab
 from reportlab.lib.pagesizes import A4
@@ -15,214 +11,200 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 
 DB_NAME = "casino_watch.db"
-SCREENSHOT_DIR = "screenshots"
+SHOT_DIR = "screenshots"
 DEFAULT_URL = "https://betking.com.ua"
 
-
-class Database:
-    def __init__(self, db_name=DB_NAME):
-        self.conn = sqlite3.connect(db_name, check_same_thread=False)
+class DB:
+    def __init__(self):
+        self.conn = sqlite3.connect(DB_NAME, check_same_thread=False)
         self.lock = threading.Lock()
-        self.create_tables()
-
-    def create_tables(self):
         with self.lock:
-            cur = self.conn.cursor()
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS availability_logs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    timestamp TEXT,
-                    url TEXT,
-                    status_code INTEGER,
-                    response_ms REAL,
-                    is_error INTEGER,
-                    note TEXT
-                )
-            """)
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS transactions (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    timestamp TEXT,
-                    tx_type TEXT,
-                    amount REAL,
-                    game_name TEXT,
-                    screenshot_path TEXT
-                )
-            """)
+            c = self.conn.cursor()
+            c.execute("CREATE TABLE IF NOT EXISTS logs (id INTEGER PRIMARY KEY, ts TEXT, url TEXT, code INT, ms REAL, err INT, note TEXT)")
+            c.execute("CREATE TABLE IF NOT EXISTS txs (id INTEGER PRIMARY KEY, ts TEXT, tp TEXT, amt REAL, game TEXT, shot TEXT)")
             self.conn.commit()
 
-    def add_log(self, url, status_code, response_ms, is_error, note=""):
+    def add_log(self, url, code, ms, err, note):
         with self.lock:
-            cur = self.conn.cursor()
-            cur.execute(
-                "INSERT INTO availability_logs (timestamp, url, status_code, response_ms, is_error, note) VALUES (?, ?, ?, ?, ?, ?)",
-                (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), url, status_code, response_ms, is_error, note)
-            )
+            self.conn.execute("INSERT INTO logs (ts, url, code, ms, err, note) VALUES (?,?,?,?,?,?)",
+                              (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), url, code, ms, err, note))
             self.conn.commit()
 
     def get_logs(self, limit=100):
         with self.lock:
-            cur = self.conn.cursor()
-            cur.execute("SELECT timestamp, url, status_code, response_ms, note FROM availability_logs ORDER BY id DESC LIMIT ?", (limit,))
-            return cur.fetchall()
+            return self.conn.execute("SELECT ts, url, code, ms, note FROM logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
 
-    def add_transaction(self, tx_type, amount, game_name="", screenshot_path=""):
+    def add_tx(self, tp, amt, game, shot):
         with self.lock:
-            cur = self.conn.cursor()
-            cur.execute(
-                "INSERT INTO transactions (timestamp, tx_type, amount, game_name, screenshot_path) VALUES (?, ?, ?, ?, ?)",
-                (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), tx_type, amount, game_name, screenshot_path)
-            )
+            self.conn.execute("INSERT INTO txs (ts, tp, amt, game, shot) VALUES (?,?,?,?,?)",
+                              (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), tp, amt, game, shot))
             self.conn.commit()
 
-    def get_transactions(self):
+    def get_txs(self):
         with self.lock:
-            cur = self.conn.cursor()
-            cur.execute("SELECT timestamp, tx_type, amount, game_name, screenshot_path FROM transactions ORDER BY id DESC")
-            return cur.fetchall()
+            return self.conn.execute("SELECT ts, tp, amt, game, shot FROM txs ORDER BY id DESC").fetchall()
 
-
-class CasinoWatchApp:
+class App:
     def __init__(self, root):
         self.root = root
-        self.root.title("CASINO WATCH UA — Мониторинг и учёт сессий (v1.0)")
+        self.root.title("CASINO WATCH UA — Мониторинг и учёт (v1.0)")
         self.root.geometry("920x620")
-        os.makedirs(SCREENSHOT_DIR, exist_ok=True)
+        os.makedirs(SHOT_DIR, exist_ok=True)
+        self.db = DB()
+        self.mon = False
+        self.build_ui()
+        self.upd_logs()
+        self.upd_fin()
 
-        self.db = Database()
-        self.monitoring = False
+    def build_ui(self):
+        nb = ttk.Notebook(self.root)
+        nb.pack(fill="both", expand=True, padx=10, pady=10)
 
-        self._build_ui()
-        self.refresh_logs_table()
-        self.refresh_finance_table()
+        t1 = ttk.Frame(nb)
+        nb.add(t1, text="1. Мониторинг сайта и сбоев")
+        f1 = ttk.LabelFrame(t1, text="Параметры проверки")
+        f1.pack(fill="x", padx=10, pady=8)
 
-    def _build_ui(self):
-        notebook = ttk.Notebook(self.root)
-        notebook.pack(fill="both", expand=True, padx=10, pady=10)
+        ttk.Label(f1, text="Адрес:").grid(row=0, column=0, padx=5, pady=8)
+        self.url_v = tk.StringVar(value=DEFAULT_URL)
+        ttk.Entry(f1, textvariable=self.url_v, width=36).grid(row=0, column=1, padx=5)
 
-        tab_mon = ttk.Frame(notebook)
-        notebook.add(tab_mon, text="1. Мониторинг сайта и сбоев")
+        ttk.Label(f1, text="Интервал (сек):").grid(row=0, column=2, padx=5)
+        self.int_v = tk.IntVar(value=30)
+        ttk.Entry(f1, textvariable=self.int_v, width=8).grid(row=0, column=3, padx=5)
 
-        ctrl_frame = ttk.LabelFrame(tab_mon, text="Параметры проверки")
-        ctrl_frame.pack(fill="x", padx=10, pady=8)
+        self.btn_m = ttk.Button(f1, text="Запустить мониторинг", command=self.toggle_mon)
+        self.btn_m.grid(row=0, column=4, padx=8)
+        ttk.Button(f1, text="Проверить сейчас", command=lambda: threading.Thread(target=self.check, daemon=True).start()).grid(row=0, column=5, padx=5)
+        ttk.Button(f1, text="Скриншот экрана", command=self.shot).grid(row=0, column=6, padx=5)
 
-        ttk.Label(ctrl_frame, text="Адрес сайта:").grid(row=0, column=0, padx=5, pady=8)
-        self.url_var = tk.StringVar(value=DEFAULT_URL)
-        ttk.Entry(ctrl_frame, textvariable=self.url_var, width=36).grid(row=0, column=1, padx=5)
+        self.tr_l = ttk.Treeview(t1, columns=("t", "u", "c", "m", "n"), show="headings", height=18)
+        for col, txt, w in [("t","Дата и время",140),("u","Адрес",220),("c","Код",80),("m","Ответ (мс)",90),("n","Статус / Ошибка",330)]:
+            self.tr_l.heading(col, text=txt)
+            self.tr_l.column(col, width=w)
+        self.tr_l.pack(fill="both", expand=True, padx=10, pady=5)
 
-        ttk.Label(ctrl_frame, text="Интервал (сек):").grid(row=0, column=2, padx=5)
-        self.interval_var = tk.IntVar(value=30)
-        ttk.Entry(ctrl_frame, textvariable=self.interval_var, width=8).grid(row=0, column=3, padx=5)
+        t2 = ttk.Frame(nb)
+        nb.add(t2, text="2. Депозиты, ставки и анализ RTP")
+        f2 = ttk.LabelFrame(t2, text="Добавить запись")
+        f2.pack(fill="x", padx=10, pady=8)
 
-        self.btn_toggle_mon = ttk.Button(ctrl_frame, text="Запустить мониторинг", command=self.toggle_monitoring)
-        self.btn_toggle_mon.grid(row=0, column=4, padx=8)
+        ttk.Label(f2, text="Операция:").grid(row=0, column=0, padx=5, pady=8)
+        self.tp_v = tk.StringVar(value="Ставка")
+        ttk.Combobox(f2, textvariable=self.tp_v, values=["Депозит", "Ставка", "Выигрыш", "Вывод"], state="readonly", width=12).grid(row=0, column=1, padx=5)
 
-        ttk.Button(ctrl_frame, text="Проверить сейчас", command=self.check_once_async).grid(row=0, column=5, padx=5)
-        ttk.Button(ctrl_frame, text="Скриншот экрана", command=self.take_screenshot).grid(row=0, column=6, padx=5)
+        ttk.Label(f2, text="Сумма (₴):").grid(row=0, column=2, padx=5)
+        self.amt_v = tk.StringVar()
+        ttk.Entry(f2, textvariable=self.amt_v, width=12).grid(row=0, column=3, padx=5)
 
-        cols_log = ("time", "url", "code", "ms", "note")
-        self.tree_logs = ttk.Treeview(tab_mon, columns=cols_log, show="headings", height=18)
-        self.tree_logs.heading("time", text="Дата и время")
-        self.tree_logs.heading("url", text="Адрес")
-        self.tree_logs.heading("code", text="Код ответа")
-        self.tree_logs.heading("ms", text="Ответ (мс)")
-        self.tree_logs.heading("note", text="Статус / Ошибка")
-        self.tree_logs.column("time", width=140)
-        self.tree_logs.column("url", width=220)
-        self.tree_logs.column("code", width=80, anchor="center")
-        self.tree_logs.column("ms", width=90, anchor="center")
-        self.tree_logs.column("note", width=330)
-        self.tree_logs.pack(fill="both", expand=True, padx=10, pady=5)
+        ttk.Label(f2, text="Игра / Заметка:").grid(row=0, column=4, padx=5)
+        self.gm_v = tk.StringVar()
+        ttk.Entry(f2, textvariable=self.gm_v, width=25).grid(row=0, column=5, padx=5)
+        ttk.Button(f2, text="Сохранить (+ скриншот)", command=self.save_tx).grid(row=0, column=6, padx=8)
 
-        tab_fin = ttk.Frame(notebook)
-        notebook.add(tab_fin, text="2. Депозиты, ставки и анализ RTP")
+        self.sum_v = tk.StringVar()
+        ttk.Label(t2, textvariable=self.sum_v, font=("Segoe UI", 10, "bold")).pack(fill="x", padx=12, pady=5)
 
-        form_frame = ttk.LabelFrame(tab_fin, text="Добавить запись")
-        form_frame.pack(fill="x", padx=10, pady=8)
+        self.tr_f = ttk.Treeview(t2, columns=("t", "tp", "a", "g", "s"), show="headings", height=16)
+        for col, txt, w in [("t","Дата и время",140),("tp","Операция",100),("a","Сумма (₴)",100),("g","Игра / Примечание",260),("s","Скриншот",240)]:
+            self.tr_f.heading(col, text=txt)
+            self.tr_f.column(col, width=w)
+        self.tr_f.pack(fill="both", expand=True, padx=10, pady=5)
 
-        ttk.Label(form_frame, text="Тип операции:").grid(row=0, column=0, padx=5, pady=8)
-        self.tx_type_var = tk.StringVar(value="Ставка")
-        tx_combo = ttk.Combobox(form_frame, textvariable=self.tx_type_var, values=["Депозит", "Ставка", "Выигрыш", "Вывод"], state="readonly", width=12)
-        tx_combo.grid(row=0, column=1, padx=5)
+        bf = ttk.Frame(self.root)
+        bf.pack(fill="x", padx=10, pady=6)
+        ttk.Button(bf, text="Экспортировать доказательства и отчёт в PDF", command=self.pdf).pack(side="right")
 
-        ttk.Label(form_frame, text="Сумма (₴):").grid(row=0, column=2, padx=5)
-        self.amount_var = tk.StringVar()
-        ttk.Entry(form_frame, textvariable=self.amount_var, width=12).grid(row=0, column=3, padx=5)
-
-        ttk.Label(form_frame, text="Игра / Комментарий:").grid(row=0, column=4, padx=5)
-        self.game_var = tk.StringVar()
-        ttk.Entry(form_frame, textvariable=self.game_var, width=25).grid(row=0, column=5, padx=5)
-
-        ttk.Button(form_frame, text="Сохранить (+ скриншот)", command=self.save_transaction).grid(row=0, column=6, padx=8)
-
-        self.summary_var = tk.StringVar(value="Депозиты: 0 ₴ | Выводы: 0 ₴ | Ставки: 0 ₴ | Выигрыши: 0 ₴ | Фактический RTP: 0.00%")
-        lbl_summary = ttk.Label(tab_fin, textvariable=self.summary_var, font=("Segoe UI", 10, "bold"))
-        lbl_summary.pack(fill="x", padx=12, pady=5)
-
-        cols_fin = ("time", "type", "amount", "game", "screen")
-        self.tree_fin = ttk.Treeview(tab_fin, columns=cols_fin, show="headings", height=16)
-        self.tree_fin.heading("time", text="Дата и время")
-        self.tree_fin.heading("type", text="Операция")
-        self.tree_fin.heading("amount", text="Сумма (₴)")
-        self.tree_fin.heading("game", text="Игра / Примечание")
-        self.tree_fin.heading("screen", text="Файл скриншота")
-        self.tree_fin.column("time", width=140)
-        self.tree_fin.column("type", width=100, anchor="center")
-        self.tree_fin.column("amount", width=100, anchor="e")
-        self.tree_fin.column("game", width=260)
-        self.tree_fin.column("screen", width=240)
-        self.tree_fin.pack(fill="both", expand=True, padx=10, pady=5)
-
-        bottom_frame = ttk.Frame(self.root)
-        bottom_frame.pack(fill="x", padx=10, pady=6)
-        ttk.Button(bottom_frame, text="Экспортировать доказательства и отчёт в PDF", command=self.export_pdf).pack(side="right")
-
-    def take_screenshot(self, silent=False):
-        filename = f"shot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
-        filepath = os.path.join(SCREENSHOT_DIR, filename)
-        img = ImageGrab.grab()
-        img.save(filepath)
+    def shot(self, silent=False):
+        fp = os.path.join(SHOT_DIR, f"shot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
+        ImageGrab.grab().save(fp)
         if not silent:
-            messagebox.showinfo("Скриншот сохранён", f"Снимок экрана сохранён:\n{filepath}")
-        return filepath
+            messagebox.showinfo("Готово", f"Скриншот сохранён:\n{fp}")
+        return fp
 
-    def check_site(self):
-        url = self.url_var.get().strip()
-        start = time.perf_counter()
+    def check(self):
+        url = self.url_v.get().strip()
+        st = time.perf_counter()
         try:
-            headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CasinoWatchUA/1.0"}
-            resp = requests.get(url, headers=headers, timeout=10)
-            elapsed_ms = round((time.perf_counter() - start) * 1000, 1)
-            is_err = 1 if resp.status_code >= 400 else 0
-            note = "OK (Доступен)" if not is_err else f"Ошибка HTTP {resp.status_code}"
-            self.db.add_log(url, resp.status_code, elapsed_ms, is_err, note)
+            r = requests.get(url, headers={"User-Agent": "Mozilla/5.0 CasinoWatchUA/1.0"}, timeout=10)
+            ms = round((time.perf_counter() - st) * 1000, 1)
+            err = 1 if r.status_code >= 400 else 0
+            self.db.add_log(url, r.status_code, ms, err, "OK (Доступен)" if not err else f"Ошибка HTTP {r.status_code}")
         except Exception as e:
-            elapsed_ms = round((time.perf_counter() - start) * 1000, 1)
-            self.db.add_log(url, 0, elapsed_ms, 1, f"Сбой соединения: {str(e)[:60]}")
-        self.root.after(0, self.refresh_logs_table)
+            ms = round((time.perf_counter() - st) * 1000, 1)
+            self.db.add_log(url, 0, ms, 1, f"Сбой: {str(e)[:60]}")
+        self.root.after(0, self.upd_logs)
 
-    def check_once_async(self):
-        threading.Thread(target=self.check_site, daemon=True).start()
+    def toggle_mon(self):
+        self.mon = not self.mon
+        self.btn_m.config(text="Остановить мониторинг" if self.mon else "Запустить мониторинг")
+        if self.mon:
+            threading.Thread(target=self.loop, daemon=True).start()
 
-    def toggle_monitoring(self):
-        if not self.monitoring:
-            self.monitoring = True
-            self.btn_toggle_mon.config(text="Остановить мониторинг")
-            threading.Thread(target=self._monitor_loop, daemon=True).start()
-        else:
-            self.monitoring = False
-            self.btn_toggle_mon.config(text="Запустить мониторинг")
-
-    def _monitor_loop(self):
-        while self.monitoring:
-            self.check_site()
-            delay = max(5, self.interval_var.get())
-            for _ in range(delay):
-                if not self.monitoring:
+    def loop(self):
+        while self.mon:
+            self.check()
+            for _ in range(max(5, self.int_v.get())):
+                if not self.mon:
                     break
                 time.sleep(1)
 
-    def refresh_logs_table(self):
-        for row in self.tree_logs.get_children():
-            self.tree_logs.delete(row)
-        for item in self.db.get_logs():
+    def upd_logs(self):
+        self.tr_l.delete(*self.tr_l.get_children())
+        for row in self.db.get_logs():
+            self.tr_l.insert("", "end", values=row)
+
+    def save_tx(self):
+        try:
+            amt = float(self.amt_v.get().replace(",", "."))
+        except ValueError:
+            messagebox.showerror("Ошибка", "Введите числовую сумму.")
+            return
+        self.db.add_tx(self.tp_v.get(), amt, self.gm_v.get().strip(), self.shot(silent=True))
+        self.amt_v.set("")
+        self.upd_fin()
+
+    def upd_fin(self):
+        self.tr_f.delete(*self.tr_f.get_children())
+        rows = self.db.get_txs()
+        dep = sum(r[2] for r in rows if r[1] == "Депозит")
+        wd = sum(r[2] for r in rows if r[1] == "Вывод")
+        bets = sum(r[2] for r in rows if r[1] == "Ставка")
+        wins = sum(r[2] for r in rows if r[1] == "Выигрыш")
+        rtp = (wins / bets * 100) if bets > 0 else 0.0
+        self.sum_v.set(f"Депозиты: {dep:.2f} ₴ | Выводы: {wd:.2f} ₴ | Ставки: {bets:.2f} ₴ | Выигрыши: {wins:.2f} ₴ | Фактический RTP: {rtp:.2f}%")
+        for r in rows:
+            self.tr_f.insert("", "end", values=r)
+
+    def pdf(self):
+        sp = filedialog.asksaveasfilename(defaultextension=".pdf", filetypes=[("PDF", "*.pdf")], initialfile=f"CasinoWatchUA_{datetime.now().strftime('%Y%m%d_%H%M')}.pdf")
+        if not sp:
+            return
+        c = canvas.Canvas(sp, pagesize=A4)
+        fp = r"C:\Windows\Fonts\arial.ttf"
+        if os.path.exists(fp):
+            pdfmetrics.registerFont(TTFont("Arial", fp))
+            c.setFont("Arial", 11)
+        y = 800
+        c.drawString(40, y, f"CASINO WATCH UA — Отчёт ({datetime.now().strftime('%Y-%m-%d %H:%M')})")
+        y -= 22
+        c.drawString(40, y, self.sum_v.get())
+        y -= 28
+        c.drawString(40, y, "Журнал доступности и сбоев:")
+        y -= 18
+        for l in self.db.get_logs(15):
+            c.drawString(45, y, f"{l[0]} | Код: {l[2]} | {l[3]} мс | {l[4]}"[:95])
+            y -= 15
+        y -= 15
+        c.drawString(40, y, "Операции и ставки:")
+        y -= 18
+        for t in self.db.get_txs()[:20]:
+            c.drawString(45, y, f"{t[0]} | {t[1]}: {t[2]:.2f} UAH | {t[3]} | {os.path.basename(t[4])}"[:95])
+            y -= 15
+        c.save()
+        messagebox.showinfo("Готово", f"PDF сохранён:\n{sp}")
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
