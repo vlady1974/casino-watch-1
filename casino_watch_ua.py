@@ -12,8 +12,6 @@ ctk.set_default_color_theme("blue")
 
 
 class RTPScannerEngine:
-    """Движок перехвата теоретического и витринного RTP через Playwright."""
-
     def __init__(self, log_callback, progress_callback, row_callback):
         self.log = log_callback
         self.set_progress = progress_callback
@@ -225,6 +223,7 @@ class RTPScannerEngine:
                             if match:
                                 val = float(match.group(1))
                                 if 80.0 <= val <= 99.5:
+                                    found_data["rtp"] = f"{val:.2f}"
 
 
    
