@@ -1,4 +1,4 @@
-import asyncio, csv, re, threading
+import asyncio, csv, json, re, threading
 from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
 import customtkinter as ctk
@@ -19,14 +19,18 @@ class RTPScannerEngine:
         self.is_running = False
         self.log("⏹ Остановка сканирования...")
 
-    async def scan_site(self, url: str, max_slots: int = 15, deep_demo: bool = True):
+    async def scan_site(self, url: str, max_slots: int = 15, deep_demo: bool = True, show_browser: bool = False):
         self.is_running = True
         self.results.clear()
         if not url.startswith("http"):
             url = "https://" + url.strip()
         self.log(f"🚀 Запуск Chromium для анализа: {url}")
+        api_games = []
         async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled", "--no-sandbox"])
+            browser = await p.chromium.launch(
+                headless=not show_browser,
+                args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
+            )
             context = await browser.new_context(
                 viewport={"width": 1366, "height": 768},
                 user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -34,52 +38,82 @@ class RTPScannerEngine:
             )
             page = await context.new_page()
             await page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+
+            async def sniff_lobby_api(response):
+                try:
+                    if "json" not in response.headers.get("content-type", ""):
+                        return
+                    u = response.url.lower()
+                    if any(k in u for k in ["game", "slot", "lobby", "catalog", "casino", "collection", "provider"]):
+                        text = await response.text()
+                        if len(text) > 500:
+                            self._extract_games_from_json(json.loads(text), url, api_games)
+                except Exception:
+                    pass
+
+            page.on("response", sniff_lobby_api)
             try:
-                self.log("🌐 Загрузка страницы и прогрузка витрины...")
-                await page.goto(url, wait_until="domcontentloaded", timeout=45000)
-                await asyncio.sleep(4)
-                for _ in range(3):
-                    await page.mouse.wheel(0, 1200)
-                    await asyncio.sleep(1)
-                self.log("🔍 Поиск слотов и витринного RTP...")
-                games = await page.evaluate("""() => {
+                self.log("🌐 Загрузка страницы и прогрузка витрины (~10 сек)...")
+                await page.goto(url, wait_until="domcontentloaded", timeout=50000)
+                await asyncio.sleep(6)
+                for _ in range(4):
+                    await page.mouse.wheel(0, 1400)
+                    await asyncio.sleep(1.2)
+                self.log("🔍 Поиск слотов в API и на витрине...")
+                dom_games = await page.evaluate("""(baseUrl) => {
                     const items = [];
                     const seen = new Set();
-                    const links = Array.from(document.querySelectorAll('a[href*="/game/"], a[href*="/slots/"], a[href*="/play/"], a[href]'));
-                    for (const a of links) {
-                        const href = a.href;
-                        if (!href || seen.has(href)) continue;
-                        const img = a.querySelector('img');
+                    const origin = new URL(baseUrl).origin;
+                    const candidates = Array.from(document.querySelectorAll('a, div[class*="game" i], div[class*="slot" i], article, li'));
+                    for (const el of candidates) {
+                        const img = el.querySelector('img');
                         if (!img) continue;
-                        let title = (img.alt || '').trim();
-                        const card = a.closest('div, article, li') || a;
-                        const text = (card.innerText || '').trim();
+                        const rect = el.getBoundingClientRect();
+                        if (rect.width < 80 || rect.width > 450 || rect.height < 80 || rect.height > 450) continue;
+                        let title = (img.alt || img.title || '').trim();
+                        const text = (el.innerText || '').trim();
                         if (!title) {
                             const lines = text.split('\\n').map(s => s.trim()).filter(Boolean);
-                            title = lines.find(l => !l.includes('RTP') && l.length > 2) || '';
+                            title = lines.find(l => !l.toUpperCase().includes('RTP') && !l.toLowerCase().includes('демо') && !l.toLowerCase().includes('грати') && l.length > 2) || '';
                         }
-                        if (!title || title.length < 3) continue;
+                        if (!title || title.length < 3 || seen.has(title.toLowerCase())) continue;
+                        const a = el.tagName === 'A' ? el : el.querySelector('a');
+                        let href = a ? a.href : '';
+                        if (!href) {
+                            const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+                            href = origin + '/casino/game/' + slug;
+                        }
                         const m = text.match(/RTP\\s*[:\\-]?\\s*(\\d{1,3}(?:[.,]\\d{1,2})?)\\s*%/i);
                         const liveRtp = m ? m[1].replace(',', '.') + '%' : '—';
-                        if (href.includes('/game') || href.includes('/slot') || href.includes('/play') || liveRtp !== '—') {
-                            seen.add(href);
-                            items.push({ title, href, liveRtp });
+                        const html = el.innerHTML.toLowerCase();
+                        if (href.includes('/game') || href.includes('/slot') || href.includes('/play') || liveRtp !== '—' || html.includes('demo') || html.includes('демо') || html.includes('грати')) {
+                            seen.add(title.toLowerCase());
+                            items.push({ title, href, liveRtp, provider: '' });
                         }
                     }
                     return items;
-                }""")
-                self.log(f"✅ Найдено слотов: {len(games)}")
-                if not games:
-                    self.log("❌ Слоты не найдены. Укажите прямую ссылку на страницу со слотами.")
+                }""", url)
+                combined = []
+                seen_titles = set()
+                for g in (api_games + dom_games):
+                    key = g["title"].strip().lower()
+                    if key and key not in seen_titles:
+                        seen_titles.add(key)
+                        combined.append(g)
+                self.log(f"✅ Найдено слотов: {len(combined)} (API: {len(api_games)}, витрина: {len(dom_games)})")
+                if not combined:
+                    self.log(f"❌ Слоты не найдены. Заголовок страницы: «{await page.title()}». Включите «Окно браузера» для проверки.")
                     await browser.close()
                     return
-                target = games[:max_slots]
+                target = combined[:max_slots]
                 for idx, g in enumerate(target, 1):
                     if not self.is_running:
                         break
                     self.log(f"[{idx}/{len(target)}] Проверка: {g['title']}...")
-                    theo_rtp, provider, status = "Не проверено", "Автоопределение", "Только витрина"
-                    if deep_demo:
+                    theo_rtp = g.get("theoRtp") or "Не проверено"
+                    provider = g.get("provider") or "Автоопределение"
+                    status = "Только витрина"
+                    if deep_demo and theo_rtp == "Не проверено":
                         info = await self._sniff_demo(context, g["href"])
                         if info["rtp"]:
                             theo_rtp = f"{info['rtp']}%"
@@ -99,6 +133,25 @@ class RTPScannerEngine:
             finally:
                 await browser.close()
                 self.is_running = False
+    def _extract_games_from_json(self, obj, base_url: str, out_list: list):
+        if isinstance(obj, list):
+            for item in obj:
+                self._extract_games_from_json(item, base_url, out_list)
+        elif isinstance(obj, dict):
+            title = obj.get("title") or obj.get("name") or obj.get("gameName")
+            slug = obj.get("slug") or obj.get("identifier") or obj.get("code") or obj.get("id")
+            if isinstance(title, str) and len(title) > 2 and slug:
+                rtp_val = obj.get("rtp") or obj.get("theoreticalRtp") or obj.get("liveRtp") or obj.get("currentRtp")
+                prov = obj.get("provider") or obj.get("vendor") or obj.get("studio") or ""
+                if isinstance(prov, dict):
+                    prov = prov.get("name") or prov.get("title") or ""
+                origin = "/".join(base_url.split("/")[:3])
+                href = f"{origin}/casino/game/{slug}" if not str(slug).startswith("http") else str(slug)
+                out_list.append({"title": title.strip(), "href": href, "liveRtp": f"{rtp_val}%" if rtp_val else "—", "provider": str(prov)})
+            else:
+                for v in obj.values():
+                    if isinstance(v, (dict, list)):
+                        self._extract_games_from_json(v, base_url, out_list)
 
     async def _sniff_demo(self, context, game_url: str) -> dict:
         data = {"rtp": None, "provider": None}
@@ -132,7 +185,7 @@ class RTPScannerEngine:
         gp.on("response", on_resp)
         try:
             await gp.goto(game_url, wait_until="domcontentloaded", timeout=20000)
-            await asyncio.sleep(2)
+            await asyncio.sleep(2.5)
             btn = gp.locator("button:has-text('Демо'), button:has-text('Demo'), a:has-text('Демо'), [class*='demo' i]").first
             if await btn.count() > 0:
                 await btn.click(timeout=3000)
@@ -150,22 +203,27 @@ class CasinoWatchApp(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.title("CASINO WATCH UA — Анализатор RTP слотов")
-        self.geometry("1080x700")
+        self.geometry("1120x720")
         self.engine = RTPScannerEngine(self.append_log, self.update_progress, self.insert_row)
         self._build_ui()
 
     def _build_ui(self):
         top = ctk.CTkFrame(self)
         top.pack(fill="x", padx=15, pady=(15, 10))
-        ctk.CTkLabel(top, text="URL сайта / слотов:", font=("Segoe UI", 13, "bold")).grid(row=0, column=0, padx=10, pady=12)
-        self.url_entry = ctk.CTkEntry(top, width=360)
+        ctk.CTkLabel(top, text="URL:", font=("Segoe UI", 13, "bold")).grid(row=0, column=0, padx=(10, 5), pady=12)
+        self.url_entry = ctk.CTkEntry(top, width=320)
         self.url_entry.insert(0, "https://betking.com.ua")
         self.url_entry.grid(row=0, column=1, padx=5, pady=12)
-        ctk.CTkLabel(top, text="Лимит:").grid(row=0, column=2, padx=(10, 4))
+        self.url_entry.bind("<Control-KeyPress>", self._on_ctrl_key)
+        self.url_entry.bind("<Button-3>", lambda e: self.paste_url())
+        ctk.CTkButton(top, text="📋 Вставить", width=85, command=self.paste_url).grid(row=0, column=2, padx=4)
+        ctk.CTkLabel(top, text="Лимит:").grid(row=0, column=3, padx=(8, 4))
         self.limit_var = ctk.StringVar(value="15")
-        ctk.CTkOptionMenu(top, values=["5", "15", "30", "50", "100"], variable=self.limit_var, width=75).grid(row=0, column=3, padx=5)
+        ctk.CTkOptionMenu(top, values=["5", "15", "30", "50", "100"], variable=self.limit_var, width=70).grid(row=0, column=4, padx=4)
         self.deep_var = ctk.BooleanVar(value=True)
-        ctk.CTkCheckBox(top, text="Перехват RGS RTP (Demo)", variable=self.deep_var).grid(row=0, column=4, padx=10)
+        ctk.CTkCheckBox(top, text="RGS Demo", variable=self.deep_var).grid(row=0, column=5, padx=8)
+        self.show_browser_var = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(top, text="Окно браузера", variable=self.show_browser_var).grid(row=0, column=6, padx=8)
 
         btns = ctk.CTkFrame(self, fg_color="transparent")
         btns.pack(fill="x", padx=15, pady=(0, 10))
@@ -186,17 +244,31 @@ class CasinoWatchApp(ctk.CTk):
         style.configure("Treeview", background="#1e1e1e", foreground="#ffffff", fieldbackground="#1e1e1e", rowheight=28)
         style.configure("Treeview.Heading", background="#2b2b2b", foreground="#ffffff", font=("Segoe UI", 10, "bold"))
         self.tree = ttk.Treeview(tf, columns=("name", "provider", "live", "theo", "status"), show="headings")
-
-
-
-
         for col, title, w in [("name", "Слот", 250), ("provider", "Провайдер", 150), ("live", "RTP витрины", 140), ("theo", "Теоретический RTP", 160), ("status", "Вердикт", 220)]:
             self.tree.heading(col, text=title)
             self.tree.column(col, width=w, anchor="w" if col == "name" else "center")
         self.tree.pack(fill="both", expand=True)
+
         self.log_box = ctk.CTkTextbox(self, height=130, font=("Consolas", 11))
         self.log_box.pack(fill="x", padx=15, pady=(0, 15))
-        self.append_log("Готов к работе. Введите сайт и нажмите «Запустить RTP-сканер».")
+        self.append_log("Готов к работе. Нажмите «📋 Вставить» или правую кнопку мыши в поле URL.")
+
+    def _on_ctrl_key(self, event):
+        if event.keycode == 86:
+            self.paste_url()
+            return "break"
+        elif event.keycode == 65:
+            self.url_entry.select_range(0, "end")
+            return "break"
+
+    def paste_url(self):
+        try:
+            clip = self.clipboard_get().strip()
+            if clip:
+                self.url_entry.delete(0, "end")
+                self.url_entry.insert(0, clip)
+        except Exception:
+            pass
 
     def append_log(self, msg: str):
         t = datetime.now().strftime("%H:%M:%S")
@@ -217,7 +289,13 @@ class CasinoWatchApp(ctk.CTk):
         self.progress.set(0)
         self.start_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
-        threading.Thread(target=lambda: (asyncio.run(self.engine.scan_site(url, int(self.limit_var.get()), self.deep_var.get())), self.after(0, self._done)), daemon=True).start()
+        threading.Thread(
+            target=lambda: (
+                asyncio.run(self.engine.scan_site(url, int(self.limit_var.get()), self.deep_var.get(), self.show_browser_var.get())),
+                self.after(0, self._done),
+            ),
+            daemon=True,
+        ).start()
 
     def _done(self):
         self.start_btn.configure(state="normal")
@@ -241,5 +319,6 @@ class CasinoWatchApp(ctk.CTk):
 
 if __name__ == "__main__":
     CasinoWatchApp().mainloop()
+
 
        
