@@ -1,6 +1,7 @@
 import asyncio, csv, json, re, threading
 from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
+from urllib.parse import urlparse
 import customtkinter as ctk
 from playwright.async_api import async_playwright
 
@@ -55,11 +56,11 @@ class RTPScannerEngine:
             try:
                 self.log("🌐 Загрузка страницы и прогрузка витрины (~10 сек)...")
                 await page.goto(url, wait_until="domcontentloaded", timeout=50000)
-                await asyncio.sleep(6)
-                for _ in range(4):
+                await asyncio.sleep(5)
+                for _ in range(5):
                     await page.mouse.wheel(0, 1400)
-                    await asyncio.sleep(1.2)
-                self.log("🔍 Поиск слотов в API и на витрине...")
+                    await asyncio.sleep(1.0)
+                self.log("🔍 Сбор карточек слотов с витрины и API...")
                 dom_games = await page.evaluate("""(baseUrl) => {
                     const items = [];
                     const seen = new Set();
@@ -77,22 +78,25 @@ class RTPScannerEngine:
                             title = lines.find(l => !l.toUpperCase().includes('RTP') && !l.toLowerCase().includes('демо') && !l.toLowerCase().includes('грати') && l.length > 2) || '';
                         }
                         if (!title || title.length < 3 || seen.has(title.toLowerCase())) continue;
+
                         const a = el.tagName === 'A' ? el : el.querySelector('a');
                         let href = a ? a.href : '';
-                        if (!href) {
+                        if (!href || href.endsWith('#') || href === baseUrl) {
                             const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-                            href = origin + '/casino/game/' + slug;
+                            // Формат Betking: /casino/?game=slug
+                            href = origin + '/casino/?game=' + slug;
                         }
                         const m = text.match(/RTP\\s*[:\\-]?\\s*(\\d{1,3}(?:[.,]\\d{1,2})?)\\s*%/i);
                         const liveRtp = m ? m[1].replace(',', '.') + '%' : '—';
                         const html = el.innerHTML.toLowerCase();
-                        if (href.includes('/game') || href.includes('/slot') || href.includes('/play') || liveRtp !== '—' || html.includes('demo') || html.includes('демо') || html.includes('грати')) {
+                        if (href.includes('game=') || href.includes('/game') || href.includes('/slot') || liveRtp !== '—' || html.includes('demo') || html.includes('демо') || html.includes('грати')) {
                             seen.add(title.toLowerCase());
                             items.push({ title, href, liveRtp, provider: '' });
                         }
                     }
                     return items;
                 }""", url)
+
                 combined = []
                 seen_titles = set()
                 for g in (api_games + dom_games):
@@ -100,11 +104,13 @@ class RTPScannerEngine:
                     if key and key not in seen_titles:
                         seen_titles.add(key)
                         combined.append(g)
+
                 self.log(f"✅ Найдено слотов: {len(combined)} (API: {len(api_games)}, витрина: {len(dom_games)})")
                 if not combined:
-                    self.log(f"❌ Слоты не найдены. Заголовок страницы: «{await page.title()}». Включите «Окно браузера» для проверки.")
+                    self.log("❌ Слоты не обнаружены. Проверьте ссылку на раздел казино.")
                     await browser.close()
                     return
+
                 target = combined[:max_slots]
                 for idx, g in enumerate(target, 1):
                     if not self.is_running:
@@ -112,18 +118,34 @@ class RTPScannerEngine:
                     self.log(f"[{idx}/{len(target)}] Проверка: {g['title']}...")
                     theo_rtp = g.get("theoRtp") or "Не проверено"
                     provider = g.get("provider") or "Автоопределение"
+                    rgs_host = "—"
                     status = "Только витрина"
-                    if deep_demo and theo_rtp == "Не проверено":
+
+                    if deep_demo:
                         info = await self._sniff_demo(context, g["href"])
+                        if info["provider"]:
+                            provider = info["provider"]
+                        if info["rgs_host"]:
+                            rgs_host = info["rgs_host"]
                         if info["rtp"]:
                             theo_rtp = f"{info['rtp']}%"
                             v = float(info["rtp"])
                             status = "✅ Высокий (Оригинал)" if v >= 96.0 else ("⚠️ Средний пул" if v >= 94.0 else "🔻 Заниженный пул")
+                        elif info["rgs_host"]:
+                            theo_rtp = "Скрыт в RGS"
+                            status = f"🌐 RGS: {info['rgs_host']}"
                         else:
-                            theo_rtp, status = "Скрыт / Нет демо", "ℹ️ Требуется вход"
-                        if info["provider"]:
-                            provider = info["provider"]
-                    row = {"name": g["title"], "provider": provider, "live_rtp": g["liveRtp"], "theo_rtp": theo_rtp, "status": status, "url": g["href"]}
+                            theo_rtp = "Нет ответа RGS"
+                            status = "ℹ️ Требуется вход"
+
+                    row = {
+                        "name": g["title"],
+                        "provider": provider,
+                        "live_rtp": g["liveRtp"],
+                        "theo_rtp": theo_rtp,
+                        "status": f"{status} ({rgs_host})" if rgs_host != "—" and "RGS:" not in status else status,
+                        "url": g["href"],
+                    }
                     self.results.append(row)
                     self.add_row(row)
                     self.set_progress(idx / len(target))
@@ -133,6 +155,8 @@ class RTPScannerEngine:
             finally:
                 await browser.close()
                 self.is_running = False
+
+
     def _extract_games_from_json(self, obj, base_url: str, out_list: list):
         if isinstance(obj, list):
             for item in obj:
@@ -146,7 +170,7 @@ class RTPScannerEngine:
                 if isinstance(prov, dict):
                     prov = prov.get("name") or prov.get("title") or ""
                 origin = "/".join(base_url.split("/")[:3])
-                href = f"{origin}/casino/game/{slug}" if not str(slug).startswith("http") else str(slug)
+                href = f"{origin}/casino/?game={slug}" if not str(slug).startswith("http") else str(slug)
                 out_list.append({"title": title.strip(), "href": href, "liveRtp": f"{rtp_val}%" if rtp_val else "—", "provider": str(prov)})
             else:
                 for v in obj.values():
@@ -154,7 +178,7 @@ class RTPScannerEngine:
                         self._extract_games_from_json(v, base_url, out_list)
 
     async def _sniff_demo(self, context, game_url: str) -> dict:
-        data = {"rtp": None, "provider": None}
+        data = {"rtp": None, "provider": None, "rgs_host": None}
         gp = await context.new_page()
         patterns = [
             re.compile(r'"(?:theoretical_?)?rtp"\s*:\s*"?(\d{2}(?:\.\d{1,2})?)"?', re.I),
@@ -163,15 +187,19 @@ class RTPScannerEngine:
             re.compile(r'RTP\s*(?:is|of|:|=)\s*(\d{2}(?:\.\d{1,2})?)\s*%', re.I),
         ]
         async def on_resp(resp):
-            if data["rtp"]:
-                return
             try:
                 u = resp.url.lower()
+                if any(k in u for k in ["gs2c", "pragmatic", "3oaks", "booongo", "endorphina", "bgaming", "amusnet", "hacksaw", "playson", "rgs", "game"]):
+                    host = resp.url.split("/")[2]
+                    if "betking" not in host and not data["rgs_host"]:
+                        data["rgs_host"] = host
                 if not data["provider"]:
                     for k, v in [("pragmatic", "Pragmatic Play"), ("3oaks", "3 Oaks"), ("booongo", "3 Oaks"), ("endorphina", "Endorphina"), ("bgaming", "BGaming"), ("amusnet", "Amusnet"), ("egt", "Amusnet"), ("hacksaw", "Hacksaw"), ("netgame", "NetGame"), ("playson", "Playson")]:
                         if k in u:
                             data["provider"] = v
                             break
+                if data["rtp"]:
+                    return
                 ct = resp.headers.get("content-type", "")
                 if any(t in ct for t in ["json", "text", "xml", "javascript"]) and any(k in u for k in ["init", "config", "game", "settings", "rules", "info", "paytable", "help", "launch"]):
                     body = await resp.text()
@@ -198,7 +226,6 @@ class RTPScannerEngine:
         finally:
             await gp.close()
         return data
-
 class CasinoWatchApp(ctk.CTk):
     def __init__(self):
         super().__init__()
@@ -319,6 +346,4 @@ class CasinoWatchApp(ctk.CTk):
 
 if __name__ == "__main__":
     CasinoWatchApp().mainloop()
-
-
-       
+        
